@@ -72,12 +72,12 @@ Pipeline diatur dalam file DAG bernama <code>etl_air_quality_indonesia</code> ya
 <tr>
 <td>load_data_to_warehouse</td>
 <td>PythonOperator</td>
-<td>Menginisialisasi koneksi database PostgreSQL, membuat skema tabel air_quality_daily dan air_quality_province_summary, serta menulis seluruh dataset bersih secara idempoten.</td>
+<td>Menambahkan metadata status <code>LOADED_UNVERIFIED</code> dan timestamp <code>loaded_at</code>, menyimpan luaran CSV dan SQLite staging yang belum sampai tahap verifikasi ke <code>data/load/</code>, serta memuat ke PostgreSQL dan SQLite warehouse utama.</td>
 </tr>
 <tr>
 <td>verify_warehouse_data</td>
 <td>PythonOperator</td>
-<td>Melakukan rekonsiliasi data otomatis melalui kueri SQL untuk memvalidasi jumlah baris tersimpan dan integritas sampel data warehouse.</td>
+<td>Melakukan validasi kualitas data (rekonsiliasi baris staging, kelengkapan kolom kritis, kategori AQI valid, rentang non-negatif, bebas duplikasi, konsistensi agregasi, dan sinkronisasi PostgreSQL). Jika lolos, status dipromosikan menjadi <code>VERIFIED</code> ke <code>data/verified/</code>; jika gagal, data & laporan kegagalan disimpan di <code>data/load/</code>.</td>
 </tr>
 </table>
 
@@ -96,8 +96,16 @@ Pipeline diatur dalam file DAG bernama <code>etl_air_quality_indonesia</code> ya
 <td>Menyimpan dataset mentah (idn_air_quality_daily.csv).</td>
 </tr>
 <tr>
+<td>data/load/</td>
+<td>Menyimpan luaran CSV dan SQLite staging hasil Step 2 yang belum masuk/gagal tahap verifikasi (<code>air_quality_daily_load_unverified.csv</code>, <code>air_quality_staging_load.db</code>, serta laporan/CSV gagal verify jika verifikasi gagal).</td>
+</tr>
+<tr>
+<td>data/verified/</td>
+<td>Menyimpan hasil Step 3 (data lolos verifikasi berstatus <code>VERIFIED</code>) dalam format CSV dan SQLite produksi (<code>air_quality_warehouse_verified.db</code>).</td>
+</tr>
+<tr>
 <td>data/processed/</td>
-<td>Menyimpan output olahan berupa clean_air_quality_daily.csv dan air_quality_province_summary.csv.</td>
+<td>Menyimpan output olahan berupa clean_air_quality_daily.csv, air_quality_province_summary.csv, dan air_quality_warehouse.db.</td>
 </tr>
 <tr>
 <td>docker-compose.yaml</td>
@@ -136,6 +144,10 @@ Pipeline diatur dalam file DAG bernama <code>etl_air_quality_indonesia</code> ya
 <td>CLI script untuk memeriksa status data warehouse dan menjalankan kueri SQL langsung dari terminal.</td>
 </tr>
 <tr>
+<td>demo_check_status.py</td>
+<td>Skrip demo untuk membandingkan keberadaan berkas fisik dan status metadata antara data RAW, LOADED (Unverified), dan VERIFIED.</td>
+</tr>
+<tr>
 <td>data/processed/air_quality_warehouse.db</td>
 <td>Berkas basis data relasional SQLite Data Warehouse lokal (terintegrasi langsung di folder proyek).</td>
 </tr>
@@ -149,7 +161,6 @@ Sistem ini mengimplementasikan integrasi basis data ganda (Dual-Engine Warehouse
   <li><b>Server Data Warehouse (PostgreSQL):</b> Berjalan di Docker container dan dapat diakses dari host pada <code>localhost:5433</code> (Database: <code>airflow</code>, User: <code>airflow</code>, Password: <code>airflow</code>).</li>
   <li><b>Berkas Data Warehouse Lokal (SQLite):</b> Disimpan langsung di <code>data/processed/air_quality_warehouse.db</code> sehingga proyek di folder ini dapat langsung diakses, dikueri, dan dianalisis menggunakan tools lokal (VS Code SQLite viewer, DBeaver, script Python) tanpa ketergantungan jaringan.</li>
 </ul>
-<p>Tabel 1: air_quality_daily (Tabel Fakta Kualitas Udara Harian)</p>
 <p>Tabel 1: air_quality_daily (Tabel Fakta Kualitas Udara Harian)</p>
 <table border="1" cellpadding="8" cellspacing="0">
 <tr>
@@ -237,6 +248,21 @@ Sistem ini mengimplementasikan integrasi basis data ganda (Dual-Engine Warehouse
 <td>BOOLEAN</td>
 <td>Penanda status polusi kritis (AQI di atas 150)</td>
 </tr>
+<tr>
+<td>verification_status</td>
+<td>TEXT</td>
+<td>Status pipeline data (<code>LOADED_UNVERIFIED</code> atau <code>VERIFIED</code>)</td>
+</tr>
+<tr>
+<td>loaded_at</td>
+<td>TEXT</td>
+<td>Timestamp UTC saat data masuk tahap Load</td>
+</tr>
+<tr>
+<td>verified_at</td>
+<td>TEXT</td>
+<td>Timestamp UTC saat data lolos tahap Verifikasi (NULL jika belum diverifikasi)</td>
+</tr>
 </table>
 
 <p>Tabel 2: air_quality_province_summary (Tabel Agregasi per Provinsi dan Tahun)</p>
@@ -295,6 +321,21 @@ Sistem ini mengimplementasikan integrasi basis data ganda (Dual-Engine Warehouse
 <td>who_exceed_ratio</td>
 <td>FLOAT</td>
 <td>Rasio hari pelampauan terhadap total hari</td>
+</tr>
+<tr>
+<td>verification_status</td>
+<td>TEXT</td>
+<td>Status pipeline data (<code>LOADED_UNVERIFIED</code> atau <code>VERIFIED</code>)</td>
+</tr>
+<tr>
+<td>loaded_at</td>
+<td>TEXT</td>
+<td>Timestamp UTC saat data masuk tahap Load</td>
+</tr>
+<tr>
+<td>verified_at</td>
+<td>TEXT</td>
+<td>Timestamp UTC saat data lolos tahap Verifikasi (NULL jika belum diverifikasi)</td>
 </tr>
 </table>
 

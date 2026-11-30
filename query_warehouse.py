@@ -42,15 +42,22 @@ def show_warehouse_status():
     print(f"2. Tabel 'air_quality_province_summary' : {summary_count:,} baris")
     print("=" * 68)
     
-    # Pengecekan Status Verifikasi
-    try:
-        c.execute("SELECT verification_status, COUNT(1) FROM air_quality_daily GROUP BY verification_status")
-        status_rows = c.fetchall()
-        print("\n• Ringkasan Status Verifikasi:")
-        for status, count in status_rows:
-            print(f"  - Status '{status}': {count:,} baris")
-    except Exception:
-        pass
+    # Pengecekan Status Verifikasi per Tabel yang Tersedia
+    c.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+    existing_tables = [row[0] for row in c.fetchall()]
+    print(f"• Daftar Tabel di Warehouse            : {', '.join(existing_tables)}")
+
+    for tbl in ["air_quality_daily", "air_quality_daily_load", "air_quality_daily_verified"]:
+        if tbl not in existing_tables:
+            continue
+        try:
+            c.execute(f"SELECT verification_status, COUNT(1) FROM {tbl} GROUP BY verification_status")
+            status_rows = c.fetchall()
+            print(f"\n• Ringkasan Status Verifikasi ({tbl}):")
+            for status, count in status_rows:
+                print(f"  - Status '{status}': {count:,} baris")
+        except Exception:
+            print(f"\n• Tabel '{tbl}' belum memiliki kolom verification_status (jalankan ulang DAG).")
     
     # Sample queries
     print("\n[SAMPLE 1] 5 Wilayah dengan Rata-rata US AQI Tertinggi (Paling Berpolusi):")

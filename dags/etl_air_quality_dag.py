@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import os
 import pandas as pd
 import sqlalchemy
@@ -17,66 +17,172 @@ default_args = {
 dag = DAG(
     dag_id="etl_air_quality_indonesia",
     default_args=default_args,
-    description="Pipeline ETL Air Quality Index Indonesia (Dengan Pembeda Data Loaded vs Verified)",
+    description="Pipeline ETL Air Quality Index Indonesia (Dengan Pembeda Data Load vs Verified)",
     schedule=None,
     start_date=datetime(2026, 1, 1),
     catchup=False,
     tags=["etl", "air_quality", "uas_data_engineering", "kelompok_1"],
 )
 
+VALID_AQI_LABELS = [
+    "Baik",
+    "Sedang",
+    "Tidak Sehat Kelompok Sensitif",
+    "Tidak Sehat",
+    "Sangat Tidak Sehat",
+    "Berbahaya",
+]
+
+
+def is_airflow_container():
+    """Deteksi apakah kode berjalan di dalam container Docker Airflow."""
+    return os.path.exists(os.path.join(os.sep, "opt", "airflow", "data"))
+
+
 def get_base_dirs():
-    """Helper untuk mendeteksi path direktori di dalam Docker maupun host lokal"""
+    """Helper untuk mendeteksi path direktori di dalam Docker maupun host lokal."""
     base_dir = os.path.join(os.sep, "opt", "airflow", "data")
     if not os.path.exists(base_dir):
         base_dir = "data"
-    
+
     raw_dir = os.path.join(base_dir, "raw")
-    loaded_dir = os.path.join(base_dir, "loaded")
+    load_dir = os.path.join(base_dir, "load")
     verified_dir = os.path.join(base_dir, "verified")
     processed_dir = os.path.join(base_dir, "processed")
-    
-    for d in [raw_dir, loaded_dir, verified_dir, processed_dir]:
+
+    for d in [raw_dir, load_dir, verified_dir, processed_dir]:
         os.makedirs(d, exist_ok=True)
-        
-    return base_dir, raw_dir, loaded_dir, verified_dir, processed_dir
+
+    return base_dir, raw_dir, load_dir, verified_dir, processed_dir
+
+
+def get_postgres_engine():
+    """Membuat koneksi SQLAlchemy engine ke PostgreSQL Warehouse."""
+    db_url = sqlalchemy.engine.URL.create(
+        drivername="postgresql+psycopg",
+        username="airflow",
+        password="airflow",
+        host="postgres",
+        port=5432,
+        database="airflow",
+    )
+    return sqlalchemy.create_engine(db_url)
+
+
+def write_tables_to_engine(engine, daily_df, summary_df, daily_table, summary_table):
+    """Menulis tabel harian dan ringkasan provinsi secara idempoten lalu menutup engine."""
+    try:
+        daily_df.to_sql(
+            name=daily_table,
+            con=engine,
+            if_exists="replace",
+            index=False,
+            chunksize=5000,
+        )
+        summary_df.to_sql(
+            name=summary_table,
+            con=engine,
+            if_exists="replace",
+            index=False,
+        )
+    finally:
+        engine.dispose()
+
+
+def drop_table_if_exists(engine, table_names):
+    """Menghapus tabel staging/verified lama agar status warehouse tetap sinkron."""
+    try:
+        with engine.begin() as conn:
+            for tbl in table_names:
+                conn.execute(sqlalchemy.text(f"DROP TABLE IF EXISTS {tbl}"))
+    finally:
+        engine.dispose()
+
+
+def remove_files_if_exist(file_paths):
+    """Menghapus file lama jika ada."""
+    for path in file_paths:
+        if os.path.exists(path):
+            os.remove(path)
+
+
+def clear_stale_verified_artifacts(verified_dir, main_engine):
+    """Membersihkan artefak verified dari run sebelumnya saat proses Load baru dimulai."""
+    remove_files_if_exist([
+        os.path.join(verified_dir, "air_quality_daily_verified.csv"),
+        os.path.join(verified_dir, "air_quality_province_summary_verified.csv"),
+        os.path.join(verified_dir, "air_quality_warehouse_verified.db"),
+    ])
+    drop_table_if_exists(
+        main_engine,
+        ["air_quality_daily_verified", "air_quality_province_summary_verified"],
+    )
+
+
+def clear_stale_failure_artifacts(load_dir):
+    """Membersihkan catatan kegagalan verifikasi lama di folder data/load/."""
+    remove_files_if_exist([
+        os.path.join(load_dir, "air_quality_daily_failed_verify.csv"),
+        os.path.join(load_dir, "verification_failed_report.txt"),
+    ])
+
+
+def record_verification_failure(load_dir, df_failed, reason):
+    """Menyimpan CSV data yang gagal verifikasi beserta alasan kegagalan ke data/load/."""
+    os.makedirs(load_dir, exist_ok=True)
+    failed_csv = os.path.join(load_dir, "air_quality_daily_failed_verify.csv")
+    failed_report = os.path.join(load_dir, "verification_failed_report.txt")
+    failed_ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    if df_failed is not None and len(df_failed) > 0:
+        out_df = df_failed.copy()
+        out_df["verification_status"] = "FAILED_VERIFICATION"
+        out_df.to_csv(failed_csv, index=False)
+
+    with open(failed_report, "w", encoding="utf-8") as f:
+        f.write(f"Waktu Gagal Verifikasi : {failed_ts}\n")
+        f.write(f"Alasan Kegagalan       : {reason}\n")
+        f.write(f"Jumlah Baris Terdampak : {len(df_failed) if df_failed is not None else 0}\n")
+
 
 def extract_air_quality_data():
-    """FUNGSI 1: Ekstraksi dan Validasi Masukan Data Raw"""
+    """FUNGSI 1: Ekstraksi dan Validasi Masukan Data Raw."""
     print("=" * 65)
     print(">>> [STEP 1 / FUNGSI 1] MEMASUKKAN & MEMVALIDASI DATA RAW <<<")
     print("=" * 65)
-    
-    base_dir, raw_dir, _, _, _ = get_base_dirs()
+
+    _, raw_dir, _, _, _ = get_base_dirs()
     source_path = os.path.join(raw_dir, "idn_air_quality_daily.csv")
-    
+
     if not os.path.exists(source_path):
         raise FileNotFoundError(f"[ERROR] File raw data tidak ditemukan di: {source_path}")
-        
+
     df = pd.read_csv(source_path)
     required_cols = [
         "city", "province", "island", "date",
         "pm2_5_mean", "pm2_5_max", "pm10_mean",
-        "us_aqi_mean", "us_aqi_max", "hours", "exceeds_who_pm25"
+        "us_aqi_mean", "us_aqi_max", "hours", "exceeds_who_pm25",
     ]
-    
+
     for col in required_cols:
         if col not in df.columns:
             raise KeyError(f"[ERROR] Kolom wajib tidak ditemukan pada raw data: {col}")
-            
+
     total_records = len(df)
     if total_records == 0:
         raise ValueError("[ERROR] Dataset raw kosong")
-        
+
     print(f"[OK] Step 1 Selesai: Berhasil mengekstrak {total_records:,} baris dari {source_path}")
     print(f"[OK] Total Kolom Terbaca: {len(df.columns)} kolom.")
     return total_records
 
+
 def transform_air_quality_data():
-    """Transformasi, Pembersihan, dan Klasifikasi Kategori AQI"""
+    """Transformasi, Pembersihan, dan Klasifikasi Kategori AQI."""
     print("=" * 65)
     print(">>> [TRANSFORM] PEMBERSIHAN DATA & PERHITUNGAN INDEKS AQI <<<")
     print("=" * 65)
-    
+
     _, raw_dir, _, _, processed_dir = get_base_dirs()
     source_path = os.path.join(raw_dir, "idn_air_quality_daily.csv")
     df = pd.read_csv(source_path)
@@ -94,14 +200,10 @@ def transform_air_quality_data():
     df["quarter"] = df["date"].dt.quarter
     df["date"] = df["date"].dt.strftime("%Y-%m-%d")
 
-    # Klasifikasi Kategori AQI Standar
-    aqi_bins = [0, 50, 100, 150, 200, 300, 5000]
-    aqi_labels = [
-        "Baik", "Sedang", "Tidak Sehat Kelompok Sensitif",
-        "Tidak Sehat", "Sangat Tidak Sehat", "Berbahaya"
-    ]
+    # Klasifikasi Kategori AQI Standar (batas atas inf agar tidak menghasilkan NaN)
+    aqi_bins = [0, 50, 100, 150, 200, 300, float("inf")]
     df["aqi_category"] = pd.cut(
-        df["us_aqi_mean"], bins=aqi_bins, labels=aqi_labels, include_lowest=True
+        df["us_aqi_mean"], bins=aqi_bins, labels=VALID_AQI_LABELS, include_lowest=True
     ).astype(str)
 
     df["is_severe_pollution"] = df["us_aqi_mean"].ge(150)
@@ -130,32 +232,42 @@ def transform_air_quality_data():
     summary_df["avg_pm2_5"] = summary_df["avg_pm2_5"].round(2)
     summary_df["avg_aqi"] = summary_df["avg_aqi"].round(2)
 
-    # Simpan sementara ke processed
     clean_path = os.path.join(processed_dir, "clean_air_quality_daily.csv")
     summary_path = os.path.join(processed_dir, "air_quality_province_summary.csv")
     df.to_csv(clean_path, index=False)
     summary_df.to_csv(summary_path, index=False)
-    
+
     print(f"[OK] Transform Selesai: {len(df):,} baris siap untuk proses Load.")
     return len(df)
+
 
 def load_data_to_warehouse():
     """
     FUNGSI 2: Menyimpan Data Load (Data Masuk ke Warehouse dengan status LOADED_UNVERIFIED).
-    Data fisik disimpan ke folder data/loaded/ dan ditandai statusnya di database.
+    Luaran CSV yang belum sampai tahap verify disimpan ke folder data/load/.
     """
     print("=" * 65)
     print(">>> [STEP 2 / FUNGSI 2] MENYIMPAN DATA LOAD (STATUS: UNVERIFIED) <<<")
     print("=" * 65)
-    
-    _, _, loaded_dir, _, processed_dir = get_base_dirs()
+
+    _, _, load_dir, verified_dir, processed_dir = get_base_dirs()
     clean_path = os.path.join(processed_dir, "clean_air_quality_daily.csv")
     summary_path = os.path.join(processed_dir, "air_quality_province_summary.csv")
+
+    if not os.path.exists(clean_path) or not os.path.exists(summary_path):
+        raise FileNotFoundError("[ERROR] Hasil transform belum tersedia. Jalankan transform terlebih dahulu.")
+
+    sqlite_main = os.path.join(processed_dir, "air_quality_warehouse.db")
+    main_engine = sqlalchemy.create_engine(f"sqlite:///{sqlite_main}")
+
+    # Bersihkan artefak verified & failure report lama agar run baru bersih
+    clear_stale_verified_artifacts(verified_dir, main_engine)
+    clear_stale_failure_artifacts(load_dir)
 
     df = pd.read_csv(clean_path)
     summary_df = pd.read_csv(summary_path)
 
-    load_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    load_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
 
     # 1. Tambahkan Metadata Status Verifikasi pada Data Load
     df["verification_status"] = "LOADED_UNVERIFIED"
@@ -166,89 +278,191 @@ def load_data_to_warehouse():
     summary_df["loaded_at"] = load_timestamp
     summary_df["verified_at"] = None
 
-    # 2. Simpan Salinan Fisik Khusus Data Load ke folder data/loaded/
-    loaded_csv_daily = os.path.join(loaded_dir, "air_quality_daily_loaded_unverified.csv")
-    loaded_csv_summary = os.path.join(loaded_dir, "air_quality_province_summary_loaded_unverified.csv")
-    df.to_csv(loaded_csv_daily, index=False)
-    summary_df.to_csv(loaded_csv_summary, index=False)
+    # 2. Simpan Luaran CSV Data Load (belum diverifikasi) ke folder data/load/
+    load_csv_daily = os.path.join(load_dir, "air_quality_daily_load_unverified.csv")
+    load_csv_summary = os.path.join(load_dir, "air_quality_province_summary_load_unverified.csv")
+    df.to_csv(load_csv_daily, index=False)
+    summary_df.to_csv(load_csv_summary, index=False)
 
-    # 3. Simpan ke Database SQLite Staging Khusus Data Load (data/loaded/)
-    loaded_sqlite_path = os.path.join(loaded_dir, "air_quality_staging_loaded.db")
-    loaded_sqlite_engine = sqlalchemy.create_engine(f"sqlite:///{loaded_sqlite_path}")
-    df.to_sql(name="air_quality_daily_loaded", con=loaded_sqlite_engine, if_exists="replace", index=False, chunksize=5000)
-    summary_df.to_sql(name="air_quality_province_summary_loaded", con=loaded_sqlite_engine, if_exists="replace", index=False)
+    # 3. Simpan ke Database SQLite Staging Khusus Data Load (data/load/)
+    load_sqlite_path = os.path.join(load_dir, "air_quality_staging_load.db")
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{load_sqlite_path}"),
+        df,
+        summary_df,
+        "air_quality_daily_load",
+        "air_quality_province_summary_load",
+    )
 
-    # 4. Simpan ke PostgreSQL Warehouse (Tabel Staging & Utama berstatus LOADED_UNVERIFIED)
+    # 4. Simpan ke SQLite lokal utama (tabel utama + tabel staging load)
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{sqlite_main}"),
+        df,
+        summary_df,
+        "air_quality_daily",
+        "air_quality_province_summary",
+    )
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{sqlite_main}"),
+        df,
+        summary_df,
+        "air_quality_daily_load",
+        "air_quality_province_summary_load",
+    )
+
+    # 5. Simpan ke PostgreSQL Warehouse (Wajib berhasil saat dijalankan di Docker Airflow)
     try:
-        db_url = sqlalchemy.engine.URL.create(
-            drivername="postgresql+psycopg",
-            username="airflow",
-            password="airflow",
-            host="postgres",
-            port=5432,
-            database="airflow",
+        drop_table_if_exists(
+            get_postgres_engine(),
+            ["air_quality_daily_verified", "air_quality_province_summary_verified"],
         )
-        engine = sqlalchemy.create_engine(db_url)
-        df.to_sql(name="air_quality_daily", con=engine, if_exists="replace", index=False, chunksize=5000)
-        summary_df.to_sql(name="air_quality_province_summary", con=engine, if_exists="replace", index=False)
+        write_tables_to_engine(
+            get_postgres_engine(),
+            df,
+            summary_df,
+            "air_quality_daily",
+            "air_quality_province_summary",
+        )
+        write_tables_to_engine(
+            get_postgres_engine(),
+            df,
+            summary_df,
+            "air_quality_daily_load",
+            "air_quality_province_summary_load",
+        )
         print("[OK] Data Load berhasil dimuat ke PostgreSQL Warehouse (Status: LOADED_UNVERIFIED)")
     except Exception as e:
-        print(f"[WARN] PostgreSQL belum aktif, data load tersimpan via SQLite: {e}")
+        if is_airflow_container():
+            raise RuntimeError(f"[ERROR] Gagal memuat data load ke PostgreSQL Warehouse: {e}") from e
+        print(f"[WARN] Menjalankan di luar Docker, PostgreSQL dilewati: {e}")
 
-    # 5. Simpan juga ke SQLite lokal utama
-    sqlite_main = os.path.join(processed_dir, "air_quality_warehouse.db")
-    main_engine = sqlalchemy.create_engine(f"sqlite:///{sqlite_main}")
-    df.to_sql(name="air_quality_daily", con=main_engine, if_exists="replace", index=False, chunksize=5000)
-    summary_df.to_sql(name="air_quality_province_summary", con=main_engine, if_exists="replace", index=False)
-
-    print(f"[OK] Step 2 Selesai: Berkas data load tersimpan di: {loaded_csv_daily}")
-    print(f"[OK] Database staging tersimpan di: {loaded_sqlite_path}")
+    print(f"[OK] Step 2 Selesai: File CSV data load tersimpan di: {load_csv_daily}")
+    print(f"[OK] Database staging tersimpan di: {load_sqlite_path}")
     print(f"[INFO] Status saat ini: {len(df):,} baris data berstatus 'LOADED_UNVERIFIED' (Belum diverifikasi).")
     return len(df)
+
 
 def verify_warehouse_data():
     """
     FUNGSI 3: Memvalidasi Kualitas Data & Membedakan Data yang Terverifikasi.
-    Data yang lolos verifikasi diubah statusnya menjadi VERIFIED dan disimpan ke folder data/verified/.
+    Jika lolos, status menjadi VERIFIED dan disimpan ke data/verified/.
+    Jika gagal, laporan & CSV data gagal disimpan di data/load/ dan task berstatus FAILED.
     """
     print("=" * 65)
     print(">>> [STEP 3 / FUNGSI 3] VERIFIKASI DATA (MENGUBAH KE STATUS VERIFIED) <<<")
     print("=" * 65)
-    
-    _, _, loaded_dir, verified_dir, processed_dir = get_base_dirs()
-    sqlite_main = os.path.join(processed_dir, "air_quality_warehouse.db")
-    main_engine = sqlalchemy.create_engine(f"sqlite:///{sqlite_main}")
 
-    # 1. Baca data yang berstatus LOADED_UNVERIFIED
-    df_loaded = pd.read_sql("SELECT * FROM air_quality_daily", con=main_engine)
-    summary_loaded = pd.read_sql("SELECT * FROM air_quality_province_summary", con=main_engine)
+    _, _, load_dir, verified_dir, processed_dir = get_base_dirs()
+    sqlite_main = os.path.join(processed_dir, "air_quality_warehouse.db")
+    load_sqlite_path = os.path.join(load_dir, "air_quality_staging_load.db")
+    load_csv_daily = os.path.join(load_dir, "air_quality_daily_load_unverified.csv")
+
+    if not os.path.exists(sqlite_main) or not os.path.exists(load_sqlite_path) or not os.path.exists(load_csv_daily):
+        reason = "Berkas atau database hasil Step 2 (data/load/) tidak ditemukan."
+        record_verification_failure(load_dir, None, reason)
+        raise FileNotFoundError(f"[ERROR] Verifikasi Gagal: {reason}")
+
+    main_engine = sqlalchemy.create_engine(f"sqlite:///{sqlite_main}")
+    load_engine = sqlalchemy.create_engine(f"sqlite:///{load_sqlite_path}")
+    try:
+        df_loaded = pd.read_sql("SELECT * FROM air_quality_daily", con=main_engine)
+        summary_loaded = pd.read_sql("SELECT * FROM air_quality_province_summary", con=main_engine)
+        staging_count = pd.read_sql(
+            "SELECT COUNT(1) AS cnt FROM air_quality_daily_load", con=load_engine
+        )["cnt"].iloc[0]
+    finally:
+        main_engine.dispose()
+        load_engine.dispose()
 
     total_records = len(df_loaded)
     if total_records == 0:
-        raise ValueError("[ERROR] Verifikasi Gagal: Tidak ada data load yang ditemukan untuk diverifikasi.")
+        reason = "Tidak ada data load yang ditemukan untuk diverifikasi."
+        record_verification_failure(load_dir, df_loaded, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
 
     # 2. Uji Integritas Data (Quality Check Rules)
-    print("[1/3] Memeriksa kelengkapan nilai kolom kritis (Missing Values Check)...")
-    critical_cols = ["city", "province", "date", "us_aqi_mean", "pm2_5_mean"]
+    print("[1/5] Memeriksa rekonsiliasi jumlah baris staging load vs warehouse...")
+    if total_records != int(staging_count):
+        reason = f"Jumlah baris warehouse ({total_records}) tidak cocok dengan staging load ({staging_count})."
+        record_verification_failure(load_dir, df_loaded, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+
+    invalid_status_rows = df_loaded[df_loaded["verification_status"] != "LOADED_UNVERIFIED"]
+    if len(invalid_status_rows) > 0:
+        reason = f"Ditemukan {len(invalid_status_rows)} baris dengan status awal bukan LOADED_UNVERIFIED."
+        record_verification_failure(load_dir, invalid_status_rows, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+    print(f"      -> Lolos: {total_records:,} baris cocok & berstatus awal LOADED_UNVERIFIED.")
+
+    print("[2/5] Memeriksa kelengkapan nilai kolom kritis & validitas kategori...")
+    critical_cols = [
+        "city", "province", "island", "date",
+        "pm2_5_mean", "pm2_5_max", "pm10_mean",
+        "us_aqi_mean", "us_aqi_max", "hours",
+        "exceeds_who_pm25", "aqi_category",
+    ]
     for col in critical_cols:
-        null_count = df_loaded[col].isnull().sum()
-        if null_count > 0:
-            raise ValueError(f"[ERROR] Verifikasi Gagal: Ditemukan {null_count} nilai null pada kolom {col}.")
-    print("      -> Lolos: Tidak ada null pada kolom kritis.")
+        null_rows = df_loaded[df_loaded[col].isnull()]
+        if len(null_rows) > 0:
+            reason = f"Ditemukan {len(null_rows)} nilai null pada kolom {col}."
+            record_verification_failure(load_dir, null_rows, reason)
+            raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
 
-    print("[2/3] Memeriksa rentang logis data (Range & Anomaly Check)...")
-    invalid_aqi = df_loaded[df_loaded["us_aqi_mean"] < 0]
-    if len(invalid_aqi) > 0:
-        raise ValueError(f"[ERROR] Verifikasi Gagal: Ditemukan {len(invalid_aqi)} baris dengan nilai AQI negatif.")
-    print("      -> Lolos: Nilai AQI berada dalam rentang valid non-negatif.")
+    invalid_cat = df_loaded[~df_loaded["aqi_category"].isin(VALID_AQI_LABELS)]
+    if len(invalid_cat) > 0:
+        reason = f"Ditemukan {len(invalid_cat)} kategori AQI tidak valid."
+        record_verification_failure(load_dir, invalid_cat, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+    print("      -> Lolos: Tidak ada null pada kolom kritis & seluruh kategori AQI valid.")
 
-    print("[3/3] Memeriksa konsistensi agregasi provinsi...")
+    print("[3/5] Memeriksa rentang logis data & keunikan kunci (Range & Duplicate Check)...")
+    for num_col in ["us_aqi_mean", "us_aqi_max", "pm2_5_mean", "pm2_5_max", "pm10_mean"]:
+        neg_rows = df_loaded[df_loaded[num_col] < 0]
+        if len(neg_rows) > 0:
+            reason = f"Ditemukan {len(neg_rows)} baris bernilai negatif pada kolom {num_col}."
+            record_verification_failure(load_dir, neg_rows, reason)
+            raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+
+    dup_mask = df_loaded.duplicated(subset=["city", "date"], keep=False)
+    if dup_mask.any():
+        dup_rows = df_loaded[dup_mask]
+        reason = f"Ditemukan {int(df_loaded.duplicated(subset=['city', 'date']).sum())} duplikasi (city, date)."
+        record_verification_failure(load_dir, dup_rows, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+    print("      -> Lolos: Seluruh metrik non-negatif & 0 duplikasi observasi harian.")
+
+    print("[4/5] Memeriksa konsistensi agregasi provinsi...")
     if len(summary_loaded) == 0:
-        raise ValueError("[ERROR] Verifikasi Gagal: Tabel ringkasan provinsi kosong.")
-    print(f"      -> Lolos: {len(summary_loaded)} entitas provinsi terverifikasi.")
+        reason = "Tabel ringkasan provinsi kosong."
+        record_verification_failure(load_dir, df_loaded, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+    if summary_loaded["total_observations"].sum() != total_records:
+        reason = "Total observasi pada tabel agregasi tidak cocok dengan tabel harian."
+        record_verification_failure(load_dir, df_loaded, reason)
+        raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+    print(f"      -> Lolos: {len(summary_loaded)} entitas agregasi provinsi terverifikasi.")
+
+    print("[5/5] Memeriksa sinkronisasi PostgreSQL Warehouse...")
+    if is_airflow_container():
+        pg_engine = get_postgres_engine()
+        try:
+            with pg_engine.connect() as conn:
+                pg_count = conn.execute(sqlalchemy.text("SELECT COUNT(1) FROM air_quality_daily")).scalar()
+            if pg_count != total_records:
+                reason = f"Jumlah baris PostgreSQL ({pg_count}) tidak sinkron dengan SQLite ({total_records})."
+                record_verification_failure(load_dir, df_loaded, reason)
+                raise ValueError(f"[ERROR] Verifikasi Gagal: {reason}")
+            print(f"      -> Lolos: PostgreSQL Warehouse sinkron ({pg_count:,} baris).")
+        finally:
+            pg_engine.dispose()
+    else:
+        print("      -> Dilewati (berjalan di luar container Docker Airflow).")
+
+    # Bersihkan catatan kegagalan lama jika seluruh pengecekan lolos
+    clear_stale_failure_artifacts(load_dir)
 
     # 3. Lolos Verifikasi -> Update Status Menjadi VERIFIED
-    verify_timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    verify_timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     df_loaded["verification_status"] = "VERIFIED"
     df_loaded["verified_at"] = verify_timestamp
 
@@ -263,39 +477,62 @@ def verify_warehouse_data():
 
     # 5. Simpan ke Database SQLite Produksi Terverifikasi (data/verified/)
     verified_sqlite_path = os.path.join(verified_dir, "air_quality_warehouse_verified.db")
-    verified_sqlite_engine = sqlalchemy.create_engine(f"sqlite:///{verified_sqlite_path}")
-    df_loaded.to_sql(name="air_quality_daily_verified", con=verified_sqlite_engine, if_exists="replace", index=False, chunksize=5000)
-    summary_loaded.to_sql(name="air_quality_province_summary_verified", con=verified_sqlite_engine, if_exists="replace", index=False)
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{verified_sqlite_path}"),
+        df_loaded,
+        summary_loaded,
+        "air_quality_daily_verified",
+        "air_quality_province_summary_verified",
+    )
 
-    # 6. Update status di SQLite Utama & PostgreSQL
-    df_loaded.to_sql(name="air_quality_daily", con=main_engine, if_exists="replace", index=False, chunksize=5000)
-    summary_loaded.to_sql(name="air_quality_province_summary", con=main_engine, if_exists="replace", index=False)
+    # 6. Update status di SQLite Utama (tabel utama + tabel verified)
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{sqlite_main}"),
+        df_loaded,
+        summary_loaded,
+        "air_quality_daily",
+        "air_quality_province_summary",
+    )
+    write_tables_to_engine(
+        sqlalchemy.create_engine(f"sqlite:///{sqlite_main}"),
+        df_loaded,
+        summary_loaded,
+        "air_quality_daily_verified",
+        "air_quality_province_summary_verified",
+    )
 
+    # 7. Update status di PostgreSQL Warehouse
     try:
-        db_url = sqlalchemy.engine.URL.create(
-            drivername="postgresql+psycopg",
-            username="airflow",
-            password="airflow",
-            host="postgres",
-            port=5432,
-            database="airflow",
+        write_tables_to_engine(
+            get_postgres_engine(),
+            df_loaded,
+            summary_loaded,
+            "air_quality_daily",
+            "air_quality_province_summary",
         )
-        engine = sqlalchemy.create_engine(db_url)
-        df_loaded.to_sql(name="air_quality_daily", con=engine, if_exists="replace", index=False, chunksize=5000)
-        summary_loaded.to_sql(name="air_quality_province_summary", con=engine, if_exists="replace", index=False)
+        write_tables_to_engine(
+            get_postgres_engine(),
+            df_loaded,
+            summary_loaded,
+            "air_quality_daily_verified",
+            "air_quality_province_summary_verified",
+        )
         print("[OK] Status data di PostgreSQL Warehouse telah diperbarui menjadi 'VERIFIED'.")
     except Exception as e:
-        print(f"[WARN] PostgreSQL sync note: {e}")
+        if is_airflow_container():
+            raise RuntimeError(f"[ERROR] Gagal memperbarui status VERIFIED di PostgreSQL: {e}") from e
+        print(f"[WARN] Menjalankan di luar Docker, PostgreSQL sync dilewati: {e}")
 
     print("=" * 65)
-    print(f"[OK] VERIFIKASI SUKSES 100%!")
-    print(f"[OK] Status Berubah: 'LOADED_UNVERIFIED' ===> 'VERIFIED'")
+    print("[OK] VERIFIKASI SUKSES 100%!")
+    print("[OK] Status Berubah: 'LOADED_UNVERIFIED' ===> 'VERIFIED'")
     print(f"[OK] File Data Terverifikasi : {verified_csv_daily}")
     print(f"[OK] Database Terverifikasi  : {verified_sqlite_path}")
     print(f"[OK] Waktu Verifikasi        : {verify_timestamp}")
     print(f"[OK] Total Data Terverifikasi: {total_records:,} baris.")
     print("=" * 65)
     return total_records
+
 
 task_extract = PythonOperator(
     task_id="extract_raw_data",
